@@ -8,7 +8,7 @@
  osfmk/arm/io_map.c		standard
 --- /dev/null
 +++ b/osfmk/arm64/sweet_ramfb.c
-@@ -0,0 +1,190 @@
+@@ -0,0 +1,201 @@
 +/*
 + * QEMU virt ramfb setup for the SWEET bring-up kernel.
 + *
@@ -24,7 +24,6 @@
 +#include <machine/machine_routines.h>
 +#include <pexpert/device_tree.h>
 +#include <libkern/OSByteOrder.h>
-+#include <libkern/libkern.h>
 +#include <stdint.h>
 +
 +#define FW_CFG_FILE_DIR             0x19
@@ -108,6 +107,18 @@
 +	return false;
 +}
 +
++static bool
++sweet_fw_cfg_name_is_ramfb(const uint8_t *name)
++{
++	static const char expected[] = "etc/ramfb";
++	for (unsigned int i = 0; i < sizeof(expected); i++) {
++		if (name[i] != (uint8_t)expected[i]) {
++			return false;
++		}
++	}
++	return true;
++}
++
 +static int
 +sweet_fw_cfg_ramfb_selector(void)
 +{
@@ -126,7 +137,7 @@
 +		for (unsigned int j = 0; j < sizeof(entry); j++) {
 +			entry[j] = *sweet_fw_cfg_data;
 +		}
-+		if (strncmp((const char *)&entry[8], "etc/ramfb", sizeof(entry) - 8) == 0) {
++		if (sweet_fw_cfg_name_is_ramfb(&entry[8])) {
 +			if (sweet_fw_cfg_be32(entry) < sizeof(sweet_ramfb_config)) {
 +				return -1;
 +			}
