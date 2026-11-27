@@ -1,0 +1,201 @@
+--- a/osfmk/conf/files.arm64
++++ b/osfmk/conf/files.arm64
+@@ -43,4 +43,5 @@
+ osfmk/arm64/arm_vm_init.c	optional config_pmap_ppl
+ osfmk/arm64/sweet_early.c	standard
++osfmk/arm64/sweet_ramfb.c	standard
+ osfmk/arm64/arm64_hypercall.c	standard
+ osfmk/arm/io_map.c		standard
+--- /dev/null
++++ b/osfmk/arm64/sweet_ramfb.c
+@@ -0,0 +1,190 @@
++/*
++ * QEMU virt ramfb setup for the SWEET bring-up kernel.
++ *
++ * QEMU's ramfb device exposes a writable fw_cfg file (etc/ramfb). Write its
++ * scanout descriptor so the QEMU display backend reads the same RAM buffer
++ * used by sweet_early.c and pe_serial.c. No guest drawing or copy is needed.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SWEET)
++#include <kern/startup.h>
++#include <kern/misc_protos.h>
++#include <machine/machine_routines.h>
++#include <pexpert/device_tree.h>
++#include <libkern/OSByteOrder.h>
++#include <libkern/libkern.h>
++#include <stdint.h>
++
++#define FW_CFG_FILE_DIR             0x19
++#define FW_CFG_DMA_CTL_ERROR        0x01
++#define FW_CFG_DMA_CTL_SELECT       0x08
++#define FW_CFG_DMA_CTL_WRITE        0x10
++#define FW_CFG_DMA_SIGNATURE        0x51454d5520434647ULL /* "QEMU CFG" */
++#define FW_CFG_MMIO_SIZE            0x18
++#define QEMU_RAMFB_WIDTH            1080
++#define QEMU_RAMFB_HEIGHT           2400
++#define QEMU_RAMFB_STRIDE           (QEMU_RAMFB_WIDTH * 4)
++#define QEMU_RAMFB_PHYS             0x9c000000ULL
++#define QEMU_RAMFB_XRGB8888         0x34325258U /* DRM_FORMAT_XRGB8888: XR24 */
++#define FW_CFG_MAX_FILES            4096
++#define FW_CFG_DMA_TIMEOUT          1000000
++
++struct sweet_fw_cfg_dma {
++	uint32_t control;
++	uint32_t length;
++	uint64_t address;
++} __attribute__((packed, aligned(16)));
++
++struct sweet_ramfb_config {
++	uint64_t address;
++	uint32_t fourcc;
++	uint32_t flags;
++	uint32_t width;
++	uint32_t height;
++	uint32_t stride;
++} __attribute__((packed));
++
++static volatile uint8_t *sweet_fw_cfg_data;
++static volatile uint16_t *sweet_fw_cfg_selector;
++static volatile uint64_t *sweet_fw_cfg_dma_reg;
++static volatile struct sweet_fw_cfg_dma sweet_fw_cfg_dma_desc __attribute__((aligned(16)));
++static struct sweet_ramfb_config sweet_ramfb_config __attribute__((aligned(8)));
++
++static uint32_t
++sweet_fw_cfg_be32(const uint8_t *p)
++{
++	return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
++	    ((uint32_t)p[2] << 8) | p[3];
++}
++
++static uint16_t
++sweet_fw_cfg_be16(const uint8_t *p)
++{
++	return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
++}
++
++static void
++sweet_fw_cfg_select(uint16_t key)
++{
++	*sweet_fw_cfg_selector = OSSwapHostToBigInt16(key);
++	__asm__ volatile("dsb sy" ::: "memory");
++}
++
++static bool
++sweet_fw_cfg_dma(uint32_t control, uint32_t length, uint64_t address)
++{
++	uint64_t descriptor_pa = ml_vtophys((vm_offset_t)&sweet_fw_cfg_dma_desc);
++	if (descriptor_pa == 0 || (descriptor_pa & 15) != 0) {
++		return false;
++	}
++	sweet_fw_cfg_dma_desc.control = OSSwapHostToBigInt32(control);
++	sweet_fw_cfg_dma_desc.length = OSSwapHostToBigInt32(length);
++	sweet_fw_cfg_dma_desc.address = OSSwapHostToBigInt64(address);
++	__asm__ volatile("dsb sy" ::: "memory");
++	*sweet_fw_cfg_dma_reg = OSSwapHostToBigInt64(descriptor_pa);
++	__asm__ volatile("dsb sy" ::: "memory");
++
++	for (unsigned int i = 0; i < FW_CFG_DMA_TIMEOUT; i++) {
++		uint32_t status = OSSwapBigToHostInt32(sweet_fw_cfg_dma_desc.control);
++		if (status == 0) {
++			return true;
++		}
++		if (status & FW_CFG_DMA_CTL_ERROR) {
++			return false;
++		}
++	}
++	return false;
++}
++
++static int
++sweet_fw_cfg_ramfb_selector(void)
++{
++	uint8_t entry[64];
++	sweet_fw_cfg_select(FW_CFG_FILE_DIR);
++	uint8_t count_bytes[4];
++	for (unsigned int i = 0; i < sizeof(count_bytes); i++) {
++		count_bytes[i] = *sweet_fw_cfg_data;
++	}
++	uint32_t count = sweet_fw_cfg_be32(count_bytes);
++	if (count > FW_CFG_MAX_FILES) {
++		return -1;
++	}
++
++	for (uint32_t i = 0; i < count; i++) {
++		for (unsigned int j = 0; j < sizeof(entry); j++) {
++			entry[j] = *sweet_fw_cfg_data;
++		}
++		if (strncmp((const char *)&entry[8], "etc/ramfb", sizeof(entry) - 8) == 0) {
++			if (sweet_fw_cfg_be32(entry) < sizeof(sweet_ramfb_config)) {
++				return -1;
++			}
++			return sweet_fw_cfg_be16(&entry[4]);
++		}
++	}
++	return -1;
++}
++
++static void
++sweet_ramfb_startup(void)
++{
++	DTEntry entry = NULL;
++	const void *reg = NULL;
++	unsigned int reg_size = 0;
++	if (SecureDTFindEntry("name", "fw-cfg", &entry) != kSuccess ||
++	    SecureDTGetProperty(entry, "reg", &reg, &reg_size) != kSuccess ||
++	    reg_size != 2 * sizeof(uint64_t)) {
++		return;
++	}
++	const uint64_t *reg64 = (const uint64_t *)reg;
++	if (reg64[1] < FW_CFG_MMIO_SIZE) {
++		return;
++	}
++
++	vm_offset_t base = ml_io_map((vm_offset_t)reg64[0], (vm_size_t)FW_CFG_MMIO_SIZE);
++	if (base == 0) {
++		kprintf("SWEET ramfb: cannot map fw_cfg MMIO\n");
++		return;
++	}
++	sweet_fw_cfg_data = (volatile uint8_t *)base;
++	sweet_fw_cfg_selector = (volatile uint16_t *)(base + 8);
++	sweet_fw_cfg_dma_reg = (volatile uint64_t *)(base + 16);
++
++	sweet_fw_cfg_select(0);
++	if (sweet_fw_cfg_data[0] != 'Q' || sweet_fw_cfg_data[1] != 'E' ||
++	    sweet_fw_cfg_data[2] != 'M' || sweet_fw_cfg_data[3] != 'U' ||
++	    OSSwapBigToHostInt64(*sweet_fw_cfg_dma_reg) != FW_CFG_DMA_SIGNATURE) {
++		kprintf("SWEET ramfb: QEMU fw_cfg DMA is unavailable\n");
++		return;
++	}
++
++	int selector = sweet_fw_cfg_ramfb_selector();
++	if (selector < 0) {
++		kprintf("SWEET ramfb: QEMU ramfb device not found\n");
++		return;
++	}
++	uint64_t config_pa = ml_vtophys((vm_offset_t)&sweet_ramfb_config);
++	if (config_pa == 0) {
++		kprintf("SWEET ramfb: config buffer has no physical address\n");
++		return;
++	}
++
++	sweet_ramfb_config.address = OSSwapHostToBigInt64(QEMU_RAMFB_PHYS);
++	sweet_ramfb_config.fourcc = OSSwapHostToBigInt32(QEMU_RAMFB_XRGB8888);
++	sweet_ramfb_config.flags = 0;
++	sweet_ramfb_config.width = OSSwapHostToBigInt32(QEMU_RAMFB_WIDTH);
++	sweet_ramfb_config.height = OSSwapHostToBigInt32(QEMU_RAMFB_HEIGHT);
++	sweet_ramfb_config.stride = OSSwapHostToBigInt32(QEMU_RAMFB_STRIDE);
++	__asm__ volatile("dsb sy" ::: "memory");
++
++	if (!sweet_fw_cfg_dma(((uint32_t)selector << 16) | FW_CFG_DMA_CTL_SELECT, 0, 0) ||
++	    !sweet_fw_cfg_dma(FW_CFG_DMA_CTL_WRITE, sizeof(sweet_ramfb_config), config_pa)) {
++		kprintf("SWEET ramfb: fw_cfg rejected framebuffer setup\n");
++		return;
++	}
++	kprintf("SWEET ramfb: %ux%u XRGB8888 at 0x%llx connected to QEMU display\n",
++	    QEMU_RAMFB_WIDTH, QEMU_RAMFB_HEIGHT, QEMU_RAMFB_PHYS);
++}
++
++STARTUP(EARLY_BOOT, STARTUP_RANK_FIRST, sweet_ramfb_startup);
++#endif /* SWEET */
